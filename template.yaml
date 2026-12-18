@@ -1,0 +1,196 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Transform: AWS::Serverless-2016-10-31
+Description: Feed orders API, admin authentication and database
+
+Parameters:
+  FrontendOrigin:
+    Type: String
+    Description: Exact frontend origin, for example https://orders.example.com or http://localhost:4200
+Globals:
+  Function:
+    Runtime: nodejs22.x
+    Timeout: 20
+    MemorySize: 256
+
+Resources:
+  AdminUserPool:
+    Type: AWS::Cognito::UserPool
+    Properties:
+      AdminCreateUserConfig:
+        AllowAdminCreateUserOnly: true
+      UsernameAttributes: [email]
+      AutoVerifiedAttributes: [email]
+      Policies:
+        PasswordPolicy:
+          MinimumLength: 12
+          RequireLowercase: true
+          RequireUppercase: true
+          RequireNumbers: true
+          RequireSymbols: true
+  AdminUserPoolClient:
+    Type: AWS::Cognito::UserPoolClient
+    Properties:
+      UserPoolId: !Ref AdminUserPool
+      GenerateSecret: false
+      ExplicitAuthFlows:
+        - ALLOW_USER_SRP_AUTH
+        - ALLOW_REFRESH_TOKEN_AUTH
+      PreventUserExistenceErrors: ENABLED
+  OrdersTable:
+    Type: AWS::DynamoDB::Table
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: id
+          AttributeType: S
+        - AttributeName: status
+          AttributeType: S
+        - AttributeName: createdAt
+          AttributeType: S
+      KeySchema:
+        - AttributeName: id
+          KeyType: HASH
+      GlobalSecondaryIndexes:
+        - IndexName: StatusCreatedIndex
+          KeySchema:
+            - AttributeName: status
+              KeyType: HASH
+            - AttributeName: createdAt
+              KeyType: RANGE
+          Projection:
+            ProjectionType: ALL
+      PointInTimeRecoverySpecification:
+        PointInTimeRecoveryEnabled: true
+  ProductsTable:
+    Type: AWS::DynamoDB::Table
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: id
+          AttributeType: S
+        - AttributeName: catalog
+          AttributeType: S
+        - AttributeName: name
+          AttributeType: S
+      KeySchema:
+        - AttributeName: id
+          KeyType: HASH
+      GlobalSecondaryIndexes:
+        - IndexName: CatalogNameIndex
+          KeySchema:
+            - AttributeName: catalog
+              KeyType: HASH
+            - AttributeName: name
+              KeyType: RANGE
+          Projection:
+            ProjectionType: ALL
+      PointInTimeRecoverySpecification:
+        PointInTimeRecoveryEnabled: true
+  OrdersApi:
+    Type: AWS::Serverless::HttpApi
+    Properties:
+      CorsConfiguration:
+        AllowOrigins: [!Ref FrontendOrigin, 'http://localhost:4200', 'http://127.0.0.1:4200']
+        AllowHeaders: [Content-Type, Authorization]
+        AllowMethods: [GET, POST, PATCH, OPTIONS]
+      Auth:
+        Authorizers:
+          AdminAuthorizer:
+            IdentitySource: $request.header.Authorization
+            JwtConfiguration:
+              issuer: !Sub https://cognito-idp.${AWS::Region}.${AWS::URLSuffix}/${AdminUserPool}
+              audience: [!Ref AdminUserPoolClient]
+  OrdersFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: .
+      Handler: src/api.handler
+      Environment:
+        Variables:
+          ORDERS_TABLE: !Ref OrdersTable
+          PRODUCTS_TABLE: !Ref ProductsTable
+          DYNAMODB_ENDPOINT: ''
+      Policies:
+        - Statement:
+            - Effect: Allow
+              Action: [dynamodb:PutItem, dynamodb:UpdateItem]
+              Resource: !GetAtt OrdersTable.Arn
+            - Effect: Allow
+              Action: dynamodb:Query
+              Resource: !Sub ${OrdersTable.Arn}/index/StatusCreatedIndex
+            - Effect: Allow
+              Action: [dynamodb:GetItem, dynamodb:PutItem, dynamodb:UpdateItem]
+              Resource: !GetAtt ProductsTable.Arn
+            - Effect: Allow
+              Action: dynamodb:Query
+              Resource: !Sub ${ProductsTable.Arn}/index/CatalogNameIndex
+      Events:
+        CreateOrder:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref OrdersApi
+            Path: /orders
+            Method: POST
+        ListProducts:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref OrdersApi
+            Path: /products
+            Method: GET
+        ListAdminProducts:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref OrdersApi
+            Path: /admin/products
+            Method: GET
+            Auth:
+              Authorizer: AdminAuthorizer
+        CreateProduct:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref OrdersApi
+            Path: /admin/products
+            Method: POST
+            Auth:
+              Authorizer: AdminAuthorizer
+        UpdateProduct:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref OrdersApi
+            Path: /admin/products/{id}
+            Method: PATCH
+            Auth:
+              Authorizer: AdminAuthorizer
+        ListOrders:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref OrdersApi
+            Path: /admin/orders
+            Method: GET
+            Auth:
+              Authorizer: AdminAuthorizer
+        DeliverOrder:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref OrdersApi
+            Path: /admin/orders/{id}/delivered
+            Method: PATCH
+            Auth:
+              Authorizer: AdminAuthorizer
+Outputs:
+  ApiUrl:
+    Value: !GetAtt OrdersApi.ApiEndpoint
+  UserPoolId:
+    Value: !Ref AdminUserPool
+  UserPoolClientId:
+    Value: !Ref AdminUserPoolClient
+  AwsRegion:
+    Value: !Ref AWS::Region
+  OrdersTableName:
+    Value: !Ref OrdersTable
+  ProductsTableName:
+    Value: !Ref ProductsTable
