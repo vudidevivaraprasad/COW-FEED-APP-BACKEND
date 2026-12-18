@@ -6,5 +6,5 @@ s3_prefix = "FeedOrderingAppBackend"
 region = "us-east-1"
 confirm_changeset = true
 capabilities = "CAPABILITY_IAM"
-parameter_overrides = "FrontendOrigin=\"https://cow-feed-app.vercel.app\""
+parameter_overrides = "FrontendOrigin=\"https://cow-feed-app.vercel.app\" EmailJsServiceId=\"service_pj92c1l\" EmailJsTemplateId=\"template_lz6lbca\" EmailJsPublicKey=\"c7i_vh33AnIwNKmz6\""
 image_repositories = []

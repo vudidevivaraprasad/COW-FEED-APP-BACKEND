@@ -3,6 +3,7 @@ const { DynamoDBClient } = require('@aws-sdk/client-dynamodb');
 const { DynamoDBDocumentClient, GetCommand, PutCommand, QueryCommand, UpdateCommand } = require('@aws-sdk/lib-dynamodb');
 const { validateOrder } = require('./order-validation');
 const { normalizeProductInput } = require('./product-validation');
+const { sendOrderNotification } = require('./email-notification');
 
 const database = DynamoDBDocumentClient.from(new DynamoDBClient(
   process.env.DYNAMODB_ENDPOINT ? { endpoint: process.env.DYNAMODB_ENDPOINT } : {},
@@ -11,6 +12,7 @@ const table = process.env.ORDERS_TABLE;
 const productsTable = process.env.PRODUCTS_TABLE;
 const response = (statusCode, body) => ({ statusCode, headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
 const productForResponse = ({ catalog, ...product }) => product;
+const MAX_EMAIL_FALLBACK_ATTEMPTS = 3;
 
 async function loadProducts() {
   const products = [];
@@ -53,6 +55,85 @@ function parseBody(body) {
   }
 }
 
+async function emailFallbackResponse(id) {
+  const result = await database.send(new GetCommand({ TableName: table, Key: { id }, ConsistentRead: true }));
+  const order = result.Item;
+  if (!order) return response(404, { message: 'Order not found.' });
+  if (order.emailFallbackStatus === 'sent') return response(200, { message: 'Order notification was already sent.' });
+  if (order.emailFallbackStatus === 'sending') return response(202, { message: 'Order notification is already being sent.' });
+  if (!Array.isArray(order.items) || !Number.isSafeInteger(order.totalPaise) || !order.customer) {
+    return response(409, { message: 'This order does not contain the details required for an email notification.' });
+  }
+  if ((order.emailFallbackAttempts || 0) >= MAX_EMAIL_FALLBACK_ATTEMPTS) {
+    return response(429, { message: 'The email fallback retry limit has been reached.' });
+  }
+
+  const now = new Date();
+  try {
+    await database.send(new UpdateCommand({
+      TableName: table,
+      Key: { id },
+      UpdateExpression: 'SET #fallbackStatus = :sending, #fallbackStartedAt = :now ADD #fallbackAttempts :one',
+      ConditionExpression: 'attribute_exists(id) AND (attribute_not_exists(#fallbackStatus) OR #fallbackStatus = :failed OR (#fallbackStatus = :sending AND #fallbackStartedAt < :staleBefore)) AND (attribute_not_exists(#fallbackAttempts) OR #fallbackAttempts < :maxAttempts)',
+      ExpressionAttributeNames: {
+        '#fallbackStatus': 'emailFallbackStatus',
+        '#fallbackStartedAt': 'emailFallbackStartedAt',
+        '#fallbackAttempts': 'emailFallbackAttempts',
+      },
+      ExpressionAttributeValues: {
+        ':sending': 'sending',
+        ':failed': 'failed',
+        ':now': now.toISOString(),
+        ':staleBefore': new Date(now.getTime() - 2 * 60 * 1000).toISOString(),
+        ':one': 1,
+        ':maxAttempts': MAX_EMAIL_FALLBACK_ATTEMPTS,
+      },
+    }));
+  } catch (error) {
+    if (error.name !== 'ConditionalCheckFailedException') throw error;
+    const latest = await database.send(new GetCommand({ TableName: table, Key: { id }, ConsistentRead: true }));
+    if (latest.Item?.emailFallbackStatus === 'sent') return response(200, { message: 'Order notification was already sent.' });
+    if (latest.Item?.emailFallbackStatus === 'sending') return response(202, { message: 'Order notification is already being sent.' });
+    return response(429, { message: 'The email fallback retry limit has been reached.' });
+  }
+
+  try {
+    await sendOrderNotification(order);
+  } catch (error) {
+    console.error('Backend EmailJS fallback failed', error.message);
+    try {
+      await database.send(new UpdateCommand({
+        TableName: table,
+        Key: { id },
+        UpdateExpression: 'SET #fallbackStatus = :failed REMOVE #fallbackStartedAt',
+        ConditionExpression: '#fallbackStatus = :sending',
+        ExpressionAttributeNames: {
+          '#fallbackStatus': 'emailFallbackStatus',
+          '#fallbackStartedAt': 'emailFallbackStartedAt',
+        },
+        ExpressionAttributeValues: { ':failed': 'failed', ':sending': 'sending' },
+      }));
+    } catch (updateError) {
+      console.error('Could not save EmailJS fallback failure status', updateError.message);
+    }
+    return response(502, { message: 'Backend email fallback could not send the notification.' });
+  }
+
+  await database.send(new UpdateCommand({
+    TableName: table,
+    Key: { id },
+    UpdateExpression: 'SET #fallbackStatus = :sent, #fallbackSentAt = :now REMOVE #fallbackStartedAt',
+    ConditionExpression: '#fallbackStatus = :sending',
+    ExpressionAttributeNames: {
+      '#fallbackStatus': 'emailFallbackStatus',
+      '#fallbackStartedAt': 'emailFallbackStartedAt',
+      '#fallbackSentAt': 'emailFallbackSentAt',
+    },
+    ExpressionAttributeValues: { ':sent': 'sent', ':sending': 'sending', ':now': new Date().toISOString() },
+  }));
+  return response(200, { message: 'Order notification sent by the backend fallback.' });
+}
+
 exports.handler = async (event) => {
   try {
     const route = event.routeKey;
@@ -79,6 +160,12 @@ exports.handler = async (event) => {
         totalPaise: order.totalPaise,
         message: 'Your order has been placed.',
       });
+    }
+
+    if (route === 'POST /orders/{id}/email-fallback') {
+      const id = event.pathParameters?.id;
+      if (!id || !/^[0-9a-f-]{36}$/i.test(id)) return response(400, { message: 'Invalid order ID.' });
+      return await emailFallbackResponse(id);
     }
 
     if (route === 'GET /products') {

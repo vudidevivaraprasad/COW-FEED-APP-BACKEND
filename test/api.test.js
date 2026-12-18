@@ -4,6 +4,9 @@ const { DynamoDBDocumentClient, GetCommand, PutCommand, QueryCommand, UpdateComm
 
 process.env.ORDERS_TABLE = 'test-orders';
 process.env.PRODUCTS_TABLE = 'test-products';
+process.env.EMAILJS_SERVICE_ID = 'service-test';
+process.env.EMAILJS_TEMPLATE_ID = 'template-test';
+process.env.EMAILJS_PUBLIC_KEY = 'public-test';
 const { handler } = require('../src/api');
 
 const catalog = [{
@@ -33,6 +36,37 @@ test('creates an order with trusted catalog prices and snapshots in pending stat
   const body = JSON.parse(result.body);
   assert.equal(body.totalPaise, 250000);
   assert.equal(body.items[0].lineTotalPaise, 250000);
+});
+
+test('sends backend email fallback from the saved order and records its status', async (context) => {
+  const id = '12345678-1234-1234-1234-123456789012';
+  const commands = [];
+  context.mock.method(DynamoDBDocumentClient.prototype, 'send', async (request) => {
+    commands.push(request);
+    return request instanceof GetCommand ? {
+      Item: {
+        id,
+        customer: { name: 'Sita', mobile: '9876543210', village: 'Palem', mandal: 'Nellore' },
+        items: [{ name: 'Cow Feed', size: 25, sizeUnit: 'kg', packageLabel: 'bag', quantity: 2, unitPricePaise: 125000, lineTotalPaise: 250000 }],
+        totalPaise: 250000,
+      },
+    } : {};
+  });
+  let emailPayload;
+  context.mock.method(globalThis, 'fetch', async (_url, options) => {
+    emailPayload = JSON.parse(options.body);
+    return { ok: true };
+  });
+
+  const result = await handler({
+    routeKey: 'POST /orders/{id}/email-fallback',
+    pathParameters: { id },
+  });
+
+  assert.equal(result.statusCode, 200);
+  assert.equal(emailPayload.template_params.order_total, '₹2,500.00');
+  assert.equal(emailPayload.template_params.order_items, 'Cow Feed (25 kg / bag) × 2 @ ₹1,250.00 each = ₹2,500.00');
+  assert.equal(commands.filter((request) => request instanceof UpdateCommand).length, 2);
 });
 
 test('rejects invalid orders before writing', async (context) => {

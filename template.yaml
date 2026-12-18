@@ -6,6 +6,15 @@ Parameters:
   FrontendOrigin:
     Type: String
     Description: Exact frontend origin, for example https://orders.example.com or http://localhost:4200
+  EmailJsServiceId:
+    Type: String
+    Default: ''
+  EmailJsTemplateId:
+    Type: String
+    Default: ''
+  EmailJsPublicKey:
+    Type: String
+    Default: ''
 Globals:
   Function:
     Runtime: nodejs22.x
@@ -113,11 +122,14 @@ Resources:
         Variables:
           ORDERS_TABLE: !Ref OrdersTable
           PRODUCTS_TABLE: !Ref ProductsTable
+          EMAILJS_SERVICE_ID: !Ref EmailJsServiceId
+          EMAILJS_TEMPLATE_ID: !Ref EmailJsTemplateId
+          EMAILJS_PUBLIC_KEY: !Ref EmailJsPublicKey
           DYNAMODB_ENDPOINT: ''
       Policies:
         - Statement:
             - Effect: Allow
-              Action: [dynamodb:PutItem, dynamodb:UpdateItem]
+              Action: [dynamodb:GetItem, dynamodb:PutItem, dynamodb:UpdateItem]
               Resource: !GetAtt OrdersTable.Arn
             - Effect: Allow
               Action: dynamodb:Query
@@ -134,6 +146,12 @@ Resources:
           Properties:
             ApiId: !Ref OrdersApi
             Path: /orders
+            Method: POST
+        EmailFallback:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref OrdersApi
+            Path: /orders/{id}/email-fallback
             Method: POST
         ListProducts:
           Type: HttpApi
