@@ -2,6 +2,7 @@
   "OrdersFunction": {
     "ORDERS_TABLE": "feed-orders-local",
     "PRODUCTS_TABLE": "feed-products-local",
+    "EMAILJS_PRIVATE_KEY_SECRET_ARN": "",
     "DYNAMODB_ENDPOINT": "http://dynamodb-local:8000"
   }
 }

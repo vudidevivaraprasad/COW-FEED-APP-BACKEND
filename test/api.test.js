@@ -1,12 +1,14 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const { DynamoDBDocumentClient, GetCommand, PutCommand, QueryCommand, UpdateCommand } = require('@aws-sdk/lib-dynamodb');
+const { SecretsManagerClient } = require('@aws-sdk/client-secrets-manager');
 
 process.env.ORDERS_TABLE = 'test-orders';
 process.env.PRODUCTS_TABLE = 'test-products';
 process.env.EMAILJS_SERVICE_ID = 'service-test';
 process.env.EMAILJS_TEMPLATE_ID = 'template-test';
 process.env.EMAILJS_PUBLIC_KEY = 'public-test';
+process.env.EMAILJS_PRIVATE_KEY_SECRET_ARN = 'arn:aws:secretsmanager:us-east-1:123456789012:secret:test';
 const { handler } = require('../src/api');
 
 const catalog = [{
@@ -57,6 +59,7 @@ test('sends backend email fallback from the saved order and records its status',
     emailPayload = JSON.parse(options.body);
     return { ok: true };
   });
+  context.mock.method(SecretsManagerClient.prototype, 'send', async () => ({ SecretString: 'private-test' }));
 
   const result = await handler({
     routeKey: 'POST /orders/{id}/email-fallback',

@@ -1,5 +1,6 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
+const { SecretsManagerClient } = require('@aws-sdk/client-secrets-manager');
 const { createTemplateParams, sendOrderNotification } = require('../src/email-notification');
 
 const order = {
@@ -27,11 +28,14 @@ test('sends through the configured EmailJS service and template', async (context
     serviceId: process.env.EMAILJS_SERVICE_ID,
     templateId: process.env.EMAILJS_TEMPLATE_ID,
     publicKey: process.env.EMAILJS_PUBLIC_KEY,
+    secretArn: process.env.EMAILJS_PRIVATE_KEY_SECRET_ARN,
   };
   process.env.EMAILJS_SERVICE_ID = 'service-test';
   process.env.EMAILJS_TEMPLATE_ID = 'template-test';
   process.env.EMAILJS_PUBLIC_KEY = 'public-test';
+  process.env.EMAILJS_PRIVATE_KEY_SECRET_ARN = 'arn:aws:secretsmanager:us-east-1:123456789012:secret:test';
   let request;
+  context.mock.method(SecretsManagerClient.prototype, 'send', async () => ({ SecretString: 'private-test' }));
   context.mock.method(globalThis, 'fetch', async (url, options) => {
     request = { url, options };
     return { ok: true };
@@ -44,6 +48,7 @@ test('sends through the configured EmailJS service and template', async (context
     assert.equal(body.service_id, 'service-test');
     assert.equal(body.template_id, 'template-test');
     assert.equal(body.user_id, 'public-test');
+    assert.equal(body.accessToken, 'private-test');
     assert.equal(body.template_params.order_total, '₹2,750.00');
   } finally {
     if (original.serviceId === undefined) delete process.env.EMAILJS_SERVICE_ID;
@@ -52,5 +57,7 @@ test('sends through the configured EmailJS service and template', async (context
     else process.env.EMAILJS_TEMPLATE_ID = original.templateId;
     if (original.publicKey === undefined) delete process.env.EMAILJS_PUBLIC_KEY;
     else process.env.EMAILJS_PUBLIC_KEY = original.publicKey;
+    if (original.secretArn === undefined) delete process.env.EMAILJS_PRIVATE_KEY_SECRET_ARN;
+    else process.env.EMAILJS_PRIVATE_KEY_SECRET_ARN = original.secretArn;
   }
 });

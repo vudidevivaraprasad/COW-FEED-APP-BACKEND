@@ -1,10 +1,15 @@
+const { GetSecretValueCommand, SecretsManagerClient } = require('@aws-sdk/client-secrets-manager');
+
 const EMAILJS_URL = 'https://api.emailjs.com/api/v1.0/email/send';
+const secretsManager = new SecretsManagerClient({});
 const rupeeFormatter = new Intl.NumberFormat('en-IN', {
   style: 'currency',
   currency: 'INR',
   minimumFractionDigits: 2,
   maximumFractionDigits: 2,
 });
+let cachedPrivateKey = '';
+let privateKeyExpiresAt = 0;
 
 function formatPrice(paise) {
   return rupeeFormatter.format(paise / 100);
@@ -28,9 +33,25 @@ function createTemplateParams(order) {
   };
 }
 
+async function getEmailJsPrivateKey() {
+  const secretArn = process.env.EMAILJS_PRIVATE_KEY_SECRET_ARN;
+  if (!secretArn) throw new Error('Backend EmailJS private-key secret is not configured.');
+  if (cachedPrivateKey && Date.now() < privateKeyExpiresAt) return cachedPrivateKey;
+
+  const result = await secretsManager.send(new GetSecretValueCommand({ SecretId: secretArn }));
+  const privateKey = result.SecretString?.trim();
+  if (!privateKey || privateKey === 'REPLACE_WITH_EMAILJS_PRIVATE_KEY') {
+    throw new Error('Set the EmailJS Private Key in the configured AWS Secrets Manager secret.');
+  }
+  cachedPrivateKey = privateKey;
+  privateKeyExpiresAt = Date.now() + 5 * 60 * 1000;
+  return privateKey;
+}
+
 async function sendOrderNotification(order) {
   const { EMAILJS_SERVICE_ID: serviceId, EMAILJS_TEMPLATE_ID: templateId, EMAILJS_PUBLIC_KEY: publicKey } = process.env;
   if (!serviceId || !templateId || !publicKey) throw new Error('Backend EmailJS configuration is incomplete.');
+  const accessToken = await getEmailJsPrivateKey();
 
   const result = await fetch(EMAILJS_URL, {
     method: 'POST',
@@ -39,6 +60,7 @@ async function sendOrderNotification(order) {
       service_id: serviceId,
       template_id: templateId,
       user_id: publicKey,
+      accessToken,
       template_params: createTemplateParams(order),
     }),
     signal: AbortSignal.timeout(10000),

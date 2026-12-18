@@ -99,6 +99,14 @@ Resources:
             ProjectionType: ALL
       PointInTimeRecoverySpecification:
         PointInTimeRecoveryEnabled: true
+  EmailJsPrivateKeySecret:
+    Type: AWS::SecretsManager::Secret
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      Name: !Sub ${AWS::StackName}/EmailJsPrivateKey
+      Description: EmailJS Private Key for the backend order-email fallback
+      SecretString: REPLACE_WITH_EMAILJS_PRIVATE_KEY
   OrdersApi:
     Type: AWS::Serverless::HttpApi
     Properties:
@@ -125,6 +133,7 @@ Resources:
           EMAILJS_SERVICE_ID: !Ref EmailJsServiceId
           EMAILJS_TEMPLATE_ID: !Ref EmailJsTemplateId
           EMAILJS_PUBLIC_KEY: !Ref EmailJsPublicKey
+          EMAILJS_PRIVATE_KEY_SECRET_ARN: !Ref EmailJsPrivateKeySecret
           DYNAMODB_ENDPOINT: ''
       Policies:
         - Statement:
@@ -140,6 +149,9 @@ Resources:
             - Effect: Allow
               Action: dynamodb:Query
               Resource: !Sub ${ProductsTable.Arn}/index/CatalogNameIndex
+            - Effect: Allow
+              Action: secretsmanager:GetSecretValue
+              Resource: !Ref EmailJsPrivateKeySecret
       Events:
         CreateOrder:
           Type: HttpApi
@@ -212,3 +224,5 @@ Outputs:
     Value: !Ref OrdersTable
   ProductsTableName:
     Value: !Ref ProductsTable
+  EmailJsPrivateKeySecretArn:
+    Value: !Ref EmailJsPrivateKeySecret
