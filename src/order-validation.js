@@ -29,6 +29,9 @@ function validateOrder(input, products) {
         !Number.isInteger(item.quantity) || item.quantity < 1 || item.quantity > 999) {
       throw new Error('Please provide valid product quantities.');
     }
+    if (!Number.isSafeInteger(product.stock) || product.stock < item.quantity) {
+      throw new Error(`${product.name} does not have enough stock for that quantity. Please refresh the catalog.`);
+    }
     seen.add(item.productId);
     const lineTotalPaise = product.pricePaise * item.quantity;
     return {

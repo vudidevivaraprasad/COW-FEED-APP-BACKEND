@@ -18,7 +18,7 @@ Parameters:
 Globals:
   Function:
     Runtime: nodejs22.x
-    Timeout: 20
+    Timeout: 30
     MemorySize: 256
 
 Resources:
@@ -99,6 +99,23 @@ Resources:
             ProjectionType: ALL
       PointInTimeRecoverySpecification:
         PointInTimeRecoveryEnabled: true
+  ProductImagesBucket:
+    Type: AWS::S3::Bucket
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      OwnershipControls:
+        Rules:
+          - ObjectOwnership: BucketOwnerEnforced
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
   EmailJsPrivateKeySecret:
     Type: AWS::SecretsManager::Secret
     DeletionPolicy: Retain
@@ -130,6 +147,7 @@ Resources:
         Variables:
           ORDERS_TABLE: !Ref OrdersTable
           PRODUCTS_TABLE: !Ref ProductsTable
+          PRODUCT_IMAGES_BUCKET: !Ref ProductImagesBucket
           EMAILJS_SERVICE_ID: !Ref EmailJsServiceId
           EMAILJS_TEMPLATE_ID: !Ref EmailJsTemplateId
           EMAILJS_PUBLIC_KEY: !Ref EmailJsPublicKey
@@ -149,6 +167,9 @@ Resources:
             - Effect: Allow
               Action: dynamodb:Query
               Resource: !Sub ${ProductsTable.Arn}/index/CatalogNameIndex
+            - Effect: Allow
+              Action: [s3:GetObject, s3:PutObject, s3:DeleteObject]
+              Resource: !Sub ${ProductImagesBucket.Arn}/products/*
             - Effect: Allow
               Action: secretsmanager:GetSecretValue
               Resource: !Ref EmailJsPrivateKeySecret
@@ -224,5 +245,7 @@ Outputs:
     Value: !Ref OrdersTable
   ProductsTableName:
     Value: !Ref ProductsTable
+  ProductImagesBucketName:
+    Value: !Ref ProductImagesBucket
   EmailJsPrivateKeySecretArn:
     Value: !Ref EmailJsPrivateKeySecret

@@ -1,8 +1,9 @@
 const { randomUUID } = require('node:crypto');
 const { DynamoDBClient } = require('@aws-sdk/client-dynamodb');
-const { DynamoDBDocumentClient, GetCommand, PutCommand, QueryCommand, UpdateCommand } = require('@aws-sdk/lib-dynamodb');
+const { DynamoDBDocumentClient, GetCommand, PutCommand, QueryCommand, TransactWriteCommand, UpdateCommand } = require('@aws-sdk/lib-dynamodb');
 const { validateOrder } = require('./order-validation');
 const { normalizeProductInput } = require('./product-validation');
+const { deleteRemovedProductImages, productImagesForResponse, ProductImageError, saveProductImages } = require('./product-images');
 const { sendOrderNotification } = require('./email-notification');
 
 const database = DynamoDBDocumentClient.from(new DynamoDBClient(
@@ -11,7 +12,9 @@ const database = DynamoDBDocumentClient.from(new DynamoDBClient(
 const table = process.env.ORDERS_TABLE;
 const productsTable = process.env.PRODUCTS_TABLE;
 const response = (statusCode, body) => ({ statusCode, headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
-const productForResponse = ({ catalog, ...product }) => product;
+async function productForResponse({ catalog, images = [], stock = 0, ...product }) {
+  return { ...product, stock, images: await productImagesForResponse(images) };
+}
 const MAX_EMAIL_FALLBACK_ATTEMPTS = 3;
 
 async function loadProducts() {
@@ -171,50 +174,79 @@ exports.handler = async (event) => {
     if (route === 'GET /products') {
       const products = await loadProducts();
       return response(200, {
-        products: products
+        products: await Promise.all(products
           .filter((product) => product.status === 'active')
-          .map(productForResponse),
+          .map(productForResponse)),
       });
     }
 
     if (route === 'GET /admin/products') {
       const products = await loadProducts();
-      return response(200, { products: products.map(productForResponse) });
+      return response(200, { products: await Promise.all(products.map(productForResponse)) });
     }
 
     if (route === 'POST /admin/products') {
+      let request;
       let product;
       try {
-        product = normalizeProductInput(parseBody(event.body));
+        request = parseBody(event.body);
+        product = normalizeProductInput(request);
       } catch (error) {
         return response(400, { message: error.message });
       }
       const now = new Date().toISOString();
-      const item = { id: randomUUID(), catalog: 'products', ...product, createdAt: now, updatedAt: now };
-      await database.send(new PutCommand({
-        TableName: productsTable,
-        Item: item,
-        ConditionExpression: 'attribute_not_exists(id)',
-      }));
-      return response(201, { product: productForResponse(item) });
+      const id = randomUUID();
+      let images;
+      try {
+        images = await saveProductImages(id, request.images);
+      } catch (error) {
+        if (error instanceof ProductImageError) return response(400, { message: error.message });
+        throw error;
+      }
+      const item = { id, catalog: 'products', ...product, images, createdAt: now, updatedAt: now };
+      try {
+        await database.send(new PutCommand({
+          TableName: productsTable,
+          Item: item,
+          ConditionExpression: 'attribute_not_exists(id)',
+        }));
+      } catch (error) {
+        await deleteRemovedProductImages(images);
+        throw error;
+      }
+      return response(201, { product: await productForResponse(item) });
     }
 
     if (route === 'PATCH /admin/products/{id}') {
       const id = event.pathParameters?.id;
       if (!id || !/^[0-9a-f-]{36}$/i.test(id)) return response(400, { message: 'Invalid product ID.' });
 
+      let request;
       let product;
       try {
-        product = normalizeProductInput(parseBody(event.body));
+        request = parseBody(event.body);
+        product = normalizeProductInput(request);
       } catch (error) {
         return response(400, { message: error.message });
       }
 
+      const currentResult = await database.send(new GetCommand({ TableName: productsTable, Key: { id }, ConsistentRead: true }));
+      const current = currentResult.Item;
+      if (!current) return response(404, { message: 'Product not found.' });
+      let images;
       try {
-        const result = await database.send(new UpdateCommand({
+        images = await saveProductImages(id, request.images, current.images || []);
+      } catch (error) {
+        if (error instanceof ProductImageError) return response(400, { message: error.message });
+        throw error;
+      }
+
+      let result;
+      try {
+        result = await database.send(new UpdateCommand({
           TableName: productsTable,
           Key: { id },
-          UpdateExpression: 'SET #catalog = :catalog, #name = :name, #description = :description, #packageLabel = :packageLabel, #size = :size, #sizeUnit = :sizeUnit, #pricePaise = :pricePaise, #status = :status, #updatedAt = :updatedAt',
+          UpdateExpression: 'SET #catalog = :catalog, #name = :name, #description = :description, #packageLabel = :packageLabel, #size = :size, #sizeUnit = :sizeUnit, #pricePaise = :pricePaise, #stock = :stock, #images = :images, #status = :status, #updatedAt = :updatedAt',
           ConditionExpression: 'attribute_exists(id)',
           ExpressionAttributeNames: {
             '#catalog': 'catalog',
@@ -224,6 +256,8 @@ exports.handler = async (event) => {
             '#size': 'size',
             '#sizeUnit': 'sizeUnit',
             '#pricePaise': 'pricePaise',
+            '#stock': 'stock',
+            '#images': 'images',
             '#status': 'status',
             '#updatedAt': 'updatedAt',
           },
@@ -235,16 +269,20 @@ exports.handler = async (event) => {
             ':size': product.size,
             ':sizeUnit': product.sizeUnit,
             ':pricePaise': product.pricePaise,
+            ':stock': product.stock,
+            ':images': images,
             ':status': product.status,
             ':updatedAt': new Date().toISOString(),
           },
           ReturnValues: 'ALL_NEW',
         }));
-        return response(200, { product: productForResponse(result.Attributes) });
       } catch (error) {
+        await deleteRemovedProductImages(images, current.images || []);
         if (error.name === 'ConditionalCheckFailedException') return response(404, { message: 'Product not found.' });
         throw error;
       }
+      await deleteRemovedProductImages(current.images || [], images);
+      return response(200, { product: await productForResponse(result.Attributes) });
     }
 
     if (route === 'GET /admin/orders') {
@@ -271,18 +309,44 @@ exports.handler = async (event) => {
     if (route === 'PATCH /admin/orders/{id}/delivered') {
       const id = event.pathParameters?.id;
       if (!id || !/^[0-9a-f-]{36}$/i.test(id)) return response(400, { message: 'Invalid order ID.' });
+      const orderResult = await database.send(new GetCommand({ TableName: table, Key: { id }, ConsistentRead: true }));
+      const order = orderResult.Item;
+      if (!order || order.status !== 'pending') return response(409, { message: 'Order not found or already delivered. Refresh the list.' });
+      if (!Array.isArray(order.items) || order.items.length === 0 ||
+          order.items.some((item) => typeof item.productId !== 'string' || !Number.isInteger(item.quantity) || item.quantity < 1)) {
+        return response(409, { message: 'This order does not contain valid product quantities. Refresh the list.' });
+      }
+      const now = new Date().toISOString();
       try {
-        const result = await database.send(new UpdateCommand({
-          TableName: table, Key: { id },
-          UpdateExpression: 'SET #status = :delivered, deliveredAt = :now',
-          ConditionExpression: 'attribute_exists(id) AND #status = :pending',
-          ExpressionAttributeNames: { '#status': 'status' },
-          ExpressionAttributeValues: { ':delivered': 'delivered', ':pending': 'pending', ':now': new Date().toISOString() },
-          ReturnValues: 'ALL_NEW',
+        await database.send(new TransactWriteCommand({
+          TransactItems: [
+            {
+              Update: {
+                TableName: table,
+                Key: { id },
+                UpdateExpression: 'SET #status = :delivered, deliveredAt = :now',
+                ConditionExpression: 'attribute_exists(id) AND #status = :pending',
+                ExpressionAttributeNames: { '#status': 'status' },
+                ExpressionAttributeValues: { ':delivered': 'delivered', ':pending': 'pending', ':now': now },
+              },
+            },
+            ...order.items.map((item) => ({
+              Update: {
+                TableName: productsTable,
+                Key: { id: item.productId },
+                UpdateExpression: 'SET #stock = #stock - :quantity',
+                ConditionExpression: 'attribute_exists(id) AND attribute_exists(#stock) AND #stock >= :quantity',
+                ExpressionAttributeNames: { '#stock': 'stock' },
+                ExpressionAttributeValues: { ':quantity': item.quantity },
+              },
+            })),
+          ],
         }));
-        return response(200, { order: result.Attributes });
+        return response(200, { order: { ...order, status: 'delivered', deliveredAt: now } });
       } catch (error) {
-        if (error.name === 'ConditionalCheckFailedException') return response(409, { message: 'Order not found or already delivered. Refresh the list.' });
+        if (error.name === 'TransactionCanceledException' || error.name === 'ConditionalCheckFailedException') {
+          return response(409, { message: 'Insufficient stock or this order was already updated. Refresh the list and check product stock.' });
+        }
         throw error;
       }
     }

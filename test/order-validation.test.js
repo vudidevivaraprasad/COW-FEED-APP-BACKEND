@@ -3,8 +3,8 @@ const assert = require('node:assert/strict');
 const { validateOrder } = require('../src/order-validation');
 
 const products = [
-  { id: 'cow-feed', name: 'Cow Feed', size: 25, sizeUnit: 'kg', packageLabel: 'bag', pricePaise: 125000, status: 'active' },
-  { id: 'calcu-liquid', name: 'Calcu Liquid', size: 1, sizeUnit: 'L', packageLabel: 'bottle', pricePaise: 25000, status: 'active' },
+  { id: 'cow-feed', name: 'Cow Feed', size: 25, sizeUnit: 'kg', packageLabel: 'bag', pricePaise: 125000, stock: 10, status: 'active' },
+  { id: 'calcu-liquid', name: 'Calcu Liquid', size: 1, sizeUnit: 'L', packageLabel: 'bottle', pricePaise: 25000, stock: 10, status: 'active' },
 ];
 const order = () => ({
   customer: { name: ' Sita ', village: 'Palem', mandal: 'Nellore', mobile: '9876543210' },
@@ -40,4 +40,10 @@ test('rejects invalid customer details, products and quantities', () => {
 test('rejects products that have been deactivated', () => {
   const value = order();
   assert.throws(() => validateOrder(value, products.map((product) => ({ ...product, status: 'inactive' }))));
+});
+
+test('rejects quantities greater than available stock', () => {
+  const value = order();
+  value.items[0].quantity = 11;
+  assert.throws(() => validateOrder(value, products), /not have enough stock/);
 });
